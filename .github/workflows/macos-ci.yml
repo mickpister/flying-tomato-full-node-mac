@@ -1,0 +1,103 @@
+name: Native macOS (Apple Silicon) Full-Node Verification
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  macos-native:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Clone sibling Android repo for cross-repo parity tests
+        run: git clone --depth=1 https://github.com/mickpister/flying-tomato-android.git /tmp/flying-tomato
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install native i2pd via Homebrew
+        run: |
+          brew install i2pd
+          which i2pd
+          i2pd --version || true
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Run complete full-node & macOS test suite on Darwin arm64
+        env:
+          TOMATO_PHONE_DIR: /tmp/flying-tomato
+        run: npm test
+
+      - name: Verify shell scripts & generate launchd plists across all 3 macOS profiles
+        run: |
+          sh -n install-mac.sh
+          sh -n uninstall-mac.sh
+          sh -n mac/ft-exit-mac.sh
+          sh -n mac/build-app.sh
+          sh -n bin/ft-node-mac
+          mkdir -p /tmp/ft-ci-desktop /tmp/ft-ci-headless /tmp/ft-ci-server
+          sh ./install-mac.sh --mode desktop --gui yes --network live --exit none --plist-dir /tmp/ft-ci-desktop --dry-run
+          sh ./install-mac.sh --mode desktop --no-gui --network live --exit none --plist-dir /tmp/ft-ci-headless --dry-run
+          sh ./install-mac.sh --mode server --no-gui --network testnet --exit public --families v4,v6 --i2p-port 14567 --abuse abuse@example.org --allow-ssh --plist-dir /tmp/ft-ci-server --dry-run
+          for f in /tmp/ft-ci-desktop/*.plist /tmp/ft-ci-headless/*.plist /tmp/ft-ci-server/*.plist; do
+            echo "Linting $f"
+            plutil -lint "$f"
+          done
+
+      - name: Verify macOS BSD pf filter & port-80 rdr anchors with real pfctl -nf
+        run: |
+          sh ./mac/ft-exit-mac.sh --print-rules --mode private > /tmp/ft-priv.pf
+          sh ./mac/ft-exit-mac.sh --print-rules --mode public --i2p-port 14567 --allow-ssh > /tmp/ft-pub.pf
+          sh ./mac/ft-exit-mac.sh --print-rdr --notice-port 8080 > /tmp/ft-rdr.pf
+          /sbin/pfctl -nf /tmp/ft-priv.pf
+          /sbin/pfctl -nf /tmp/ft-pub.pf
+          /sbin/pfctl -nf /tmp/ft-rdr.pf
+
+      - name: Compile native Swift macOS .app bundle, icon & verify Apple Silicon codesign
+        run: |
+          sh ./mac/build-app.sh "/tmp/Flying Tomato Node.app"
+          plutil -lint "/tmp/Flying Tomato Node.app/Contents/Info.plist"
+          test -f "/tmp/Flying Tomato Node.app/Contents/Resources/AppIcon.icns"
+          file "/tmp/Flying Tomato Node.app/Contents/MacOS/FlyingTomatoNode"
+          codesign --verify --deep --strict "/tmp/Flying Tomato Node.app"
+
+      - name: Live native macOS daemon + i2pd SAM + Encrypted Control Center smoke test
+        run: |
+          DATA_TMP="$(mktemp -d)"
+          TOMATO_DATA="$DATA_TMP" TOMATO_NETWORK="testnet" node server.mjs &
+          NODE_PID=$!
+          TOMATO_DATA="$DATA_TMP" TOMATO_NETWORK="testnet" TOMATO_GUI=1 TOMATO_GUI_PORT=18788 node gui/gui-server.mjs &
+          GUI_PID=$!
+          trap 'kill $NODE_PID $GUI_PID 2>/dev/null || true; pkill -f "$DATA_TMP" 2>/dev/null || true' EXIT
+          for i in $(seq 1 25); do
+            if curl -fsS http://127.0.0.1:8787/v1/health >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:8787/v1/health | tee /tmp/health.json
+          grep -q '"ok":true' /tmp/health.json
+          grep -q '"version":"0.01"' /tmp/health.json
+          grep -q '"networkMode":"testnet"' /tmp/health.json
+          # Confirm native i2pd bound SAM on 127.0.0.1:7656
+          for i in $(seq 1 20); do
+            if nc -z 127.0.0.1 7656 2>/dev/null; then break; fi
+            sleep 1
+          done
+          nc -z 127.0.0.1 7656
+          # Confirm unauthenticated API call is rejected with 401 (zero plaintext overlay)
+          UNAUTH_CODE="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18788/api/handshake)"
+          test "$UNAUTH_CODE" = "401"
+          # Read per-launch 0600 sessionToken and confirm authenticated encrypted IPC handshake
+          SESSION_TOKEN="$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).sessionToken)' "$DATA_TMP/gui-session.json")"
+          curl -fsS -H "X-FT-Session: ${SESSION_TOKEN}" http://127.0.0.1:18788/api/handshake | tee /tmp/handshake.json
+          grep -q '"os":"darwin"' /tmp/handshake.json
+          grep -q '"version":"0.01"' /tmp/handshake.json
+          grep -q '"encryptedIpc":true' /tmp/handshake.json
+

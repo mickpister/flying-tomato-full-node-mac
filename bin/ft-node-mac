@@ -1,0 +1,155 @@
+#!/bin/sh
+# ft-node-mac — Unified macOS Desktop & Mac Server CLI for Flying Tomato Full Node.
+# Supports starting/stopping the node, toggling the localhost GUI on/off without stopping
+# the full node, enrolling handles, viewing destination/token, and managing macOS pf firewall.
+set -eu
+
+SELF="$0"
+while [ -L "$SELF" ]; do
+  TARGET="$(readlink "$SELF")"
+  case "$TARGET" in
+    /*) SELF="$TARGET" ;;
+    *) SELF="$(dirname "$SELF")/$TARGET" ;;
+  esac
+done
+ROOT_DIR="$(cd "$(dirname "$SELF")/.." && pwd)"
+
+NET="${TOMATO_NETWORK:-live}"
+case "$NET" in
+  mainnet|MAINNET|LIVE) NET="live" ;;
+  TESTNET) NET="testnet" ;;
+esac
+MODE="desktop"
+GUI_PORT="${TOMATO_GUI_PORT:-8788}"
+
+if [ -f "/Library/LaunchDaemons/com.flyingtomato.node.${NET}.plist" ]; then
+  MODE="server"
+  PLIST_DIR="/Library/LaunchDaemons"
+  DATA_DIR="${TOMATO_DATA:-/Library/Application Support/FlyingTomato/${NET}}"
+  LOG_DIR="/Library/Logs/FlyingTomato/${NET}"
+else
+  PLIST_DIR="${HOME}/Library/LaunchAgents"
+  DATA_DIR="${TOMATO_DATA:-${HOME}/Library/Application Support/FlyingTomato/${NET}}"
+  LOG_DIR="${HOME}/Library/Logs/FlyingTomato/${NET}"
+fi
+
+NODE_PLIST="${PLIST_DIR}/com.flyingtomato.node.${NET}.plist"
+GUI_PLIST="${PLIST_DIR}/com.flyingtomato.gui.${NET}.plist"
+UID_NUM="$(id -u)"
+
+NODE_BIN="$(
+  for c in "${TOMATO_NODE_BIN:-}" /opt/homebrew/opt/node@22/bin/node /opt/homebrew/bin/node /usr/local/opt/node@22/bin/node /usr/local/bin/node "$(command -v node 2>/dev/null || true)"; do
+    [ -n "$c" ] && [ -x "$c" ] && echo "$c" && break
+  done
+)"
+[ -n "$NODE_BIN" ] || NODE_BIN="node"
+
+CMD="${1:-help}"
+shift 2>/dev/null || true
+
+case "$CMD" in
+  status)
+    echo "Network: ${NET} | Profile: ${MODE} | Data: ${DATA_DIR}"
+    curl -fsS "http://127.0.0.1:8787/v1/health" 2>/dev/null || echo "Node daemon (127.0.0.1:8787): not reachable"
+    echo ""
+    if [ -f "$GUI_PLIST" ]; then
+      echo "GUI: enabled (http://127.0.0.1:${GUI_PORT}/)"
+    else
+      echo "GUI: disabled (headless)"
+    fi
+    ;;
+  start)
+    if [ "$MODE" = "server" ]; then
+      sudo launchctl bootstrap system "$NODE_PLIST" 2>/dev/null || sudo launchctl kickstart -k "system/com.flyingtomato.node.${NET}"
+    else
+      launchctl bootstrap "gui/${UID_NUM}" "$NODE_PLIST" 2>/dev/null || launchctl kickstart -k "gui/${UID_NUM}/com.flyingtomato.node.${NET}"
+    fi
+    echo "Started Flying Tomato node (${NET})."
+    ;;
+  stop)
+    if [ "$MODE" = "server" ]; then
+      sudo launchctl bootout system "$NODE_PLIST" 2>/dev/null || true
+    else
+      launchctl bootout "gui/${UID_NUM}" "$NODE_PLIST" 2>/dev/null || true
+    fi
+    echo "Stopped Flying Tomato node (${NET})."
+    ;;
+  restart)
+    "$0" stop
+    "$0" start
+    ;;
+  gui-enable)
+    OUT="$GUI_PLIST" M="$MODE" N="$NET" R="$ROOT_DIR" D="$DATA_DIR" L="$LOG_DIR" NB="$NODE_BIN" P="$GUI_PORT" \
+      "$NODE_BIN" -e '
+      import fs from "node:fs";
+      import path from "node:path";
+      import { pathToFileURL } from "node:url";
+      const { renderGuiPlist } = await import(pathToFileURL(path.join(process.env.R, "mac/launchd.mjs")).href);
+      fs.writeFileSync(process.env.OUT, renderGuiPlist({
+        mode: process.env.M, network: process.env.N, installDir: process.env.R,
+        dataDir: process.env.D, logDir: process.env.L, nodeBin: process.env.NB, guiPort: Number(process.env.P) || 8788
+      }), "utf8");
+    '
+    if [ "$MODE" = "server" ]; then
+      sudo launchctl bootout system "$GUI_PLIST" 2>/dev/null || true
+      sudo launchctl bootstrap system "$GUI_PLIST"
+    else
+      launchctl bootout "gui/${UID_NUM}" "$GUI_PLIST" 2>/dev/null || true
+      launchctl bootstrap "gui/${UID_NUM}" "$GUI_PLIST"
+    fi
+    echo "Enabled macOS GUI Control Center on http://127.0.0.1:${GUI_PORT}/"
+    ;;
+  gui-disable)
+    if [ "$MODE" = "server" ]; then
+      sudo launchctl bootout system "$GUI_PLIST" 2>/dev/null || true
+      sudo rm -f "$GUI_PLIST"
+    else
+      launchctl bootout "gui/${UID_NUM}" "$GUI_PLIST" 2>/dev/null || true
+      rm -f "$GUI_PLIST"
+    fi
+    echo "Disabled macOS GUI (full node continues running headless)."
+    ;;
+  gui-open)
+    if [ -d "/Applications/Flying Tomato Node.app" ]; then
+      open "/Applications/Flying Tomato Node.app"
+    else
+      open "http://127.0.0.1:${GUI_PORT}/"
+    fi
+    ;;
+  dest)
+    cat "${DATA_DIR}/destination.txt"
+    echo ""
+    ;;
+  token)
+    TOMATO_DATA="$DATA_DIR" "$NODE_BIN" "${ROOT_DIR}/server.mjs" token
+    ;;
+  enroll)
+    TOMATO_DATA="$DATA_DIR" "$NODE_BIN" "${ROOT_DIR}/server.mjs" enroll "${1:-}"
+    ;;
+  owner)
+    TOMATO_DATA="$DATA_DIR" "$NODE_BIN" "${ROOT_DIR}/server.mjs" owner "${1:-}"
+    ;;
+  export)
+    TOMATO_DATA="$DATA_DIR" "$NODE_BIN" "${ROOT_DIR}/server.mjs" export "$@"
+    ;;
+  logs)
+    tail -n 100 -f "${LOG_DIR}/node.out.log" "${LOG_DIR}/node.err.log"
+    ;;
+  firewall-apply)
+    sudo sh "${ROOT_DIR}/mac/ft-exit-mac.sh" --apply "$@"
+    ;;
+  firewall-verify)
+    sudo sh "${ROOT_DIR}/mac/ft-exit-mac.sh" --verify "$@"
+    ;;
+  *)
+    cat <<EOF
+ft-node-mac — Flying Tomato macOS Full Node CLI (TOMATO_NETWORK=${NET})
+Commands:
+  status | start | stop | restart | logs
+  dest | token | enroll <handle> | owner <edPub> | export [file]
+  gui-enable | gui-disable | gui-open
+  firewall-apply --mode private|public [--i2p-port PORT]
+  firewall-verify --mode private|public [--i2p-port PORT]
+EOF
+    ;;
+esac
